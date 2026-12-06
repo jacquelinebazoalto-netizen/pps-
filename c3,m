@@ -1,0 +1,550 @@
+
+#define TINY_GSM_MODEM_SIM7600
+
+#include <Arduino.h>
+#include <HardwareSerial.h>
+#include <TinyGsmClient.h>
+#include <ArduinoHttpClient.h>
+#include "esp_sleep.h"
+
+// =============================================================
+// ESP32-C3 SUPERMINI - PROYECTO MONITOREO DE NIVEL DE AGUA
+// =============================================================
+
+// --- PINES DE HARDWARE ---
+
+#define MODEM_POWER_PIN   4
+#define SENSOR_POWER_PIN  10
+
+#define SENSOR_RX         20
+#define SENSOR_TX         21
+
+#define MODEM_TX          0
+#define MODEM_RX          1
+
+#define PIN_FUENTE        3
+
+// --- CONFIGURACION DE TIEMPOS Y UMBRALES ---
+
+#define UMBRAL_DISTANCIA  1400
+
+#define TIEMPO_LECTURA_MS 30000
+#define TIME_TO_SLEEP     10
+
+#define uS_TO_S_FACTOR    1000000ULL
+
+#define SEND_INTERVAL_MS  16000
+
+// --- DIVISOR DE TENSION ---
+
+const float R1 = 20000.0;
+const float R2 = 30000.0;
+
+const float FACTOR_DIVISOR = (R1 + R2) / R2;
+
+// --- CONFIGURACION RED Y THINGSPEAK ---
+
+const char apn[]  = "igprs.claro.com.ar";
+const char user[] = "";
+const char pass[] = "";
+
+const char server[] = "api.thingspeak.com";
+const int port = 80;
+
+// Reemplazar por una API Key de escritura vigente
+String apiKey = "UC6FXJB6RIPJH2NB";
+
+// =============================================================
+// PUERTOS SERIE Y OBJETOS DE RED
+// =============================================================
+
+// UART1: SIM7600
+HardwareSerial SerialAT(1);
+
+// UART0: Sensor DYP-A19
+HardwareSerial SensorSerial(0);
+
+TinyGsm modem(SerialAT);
+
+TinyGsmClient client(modem);
+
+HttpClient http(client, server, port);
+
+// =============================================================
+// VARIABLES GLOBALES
+// =============================================================
+
+bool alertaBloqueada = false;
+bool modemEncendido = false;
+
+unsigned long tiempoInicioCiclo = 0;
+unsigned long ultimoEnvioThingSpeak = 0;
+
+int ultimaDistanciaValida = -1;
+
+// =============================================================
+// PROTOTIPOS
+// =============================================================
+
+int leerDistanciaDYP();
+
+float leerVoltajeFuente();
+
+bool encenderYConectarModem();
+
+void enviarThingSpeak(int distancia, float voltaje);
+
+// =============================================================
+// SETUP
+// =============================================================
+
+void setup() {
+
+  // Monitor serie mediante USB CDC nativo
+  Serial.begin(115200);
+
+  delay(1000);
+
+  Serial.println();
+  Serial.println("==========================================");
+  Serial.println("--- ESP32-C3: Sistema de monitoreo ---");
+  Serial.println("==========================================");
+
+  // -----------------------------------------------------------
+  // CONFIGURACION ADC
+  // -----------------------------------------------------------
+
+  analogReadResolution(12);
+
+  analogSetPinAttenuation(PIN_FUENTE, ADC_11db);
+
+  // -----------------------------------------------------------
+  // CONTROL DEL MODEM
+  // -----------------------------------------------------------
+
+  pinMode(MODEM_POWER_PIN, OUTPUT);
+
+  digitalWrite(MODEM_POWER_PIN, LOW);
+
+  // -----------------------------------------------------------
+  // CONTROL DE ALIMENTACION DEL SENSOR
+  // -----------------------------------------------------------
+
+  pinMode(SENSOR_POWER_PIN, OUTPUT);
+
+  digitalWrite(SENSOR_POWER_PIN, HIGH);
+
+  // -----------------------------------------------------------
+  // UART DEL SENSOR DYP-A19
+  // -----------------------------------------------------------
+
+  SensorSerial.begin(
+    9600,
+    SERIAL_8N1,
+    SENSOR_RX,
+    SENSOR_TX
+  );
+
+  delay(1500);
+
+  tiempoInicioCiclo = millis();
+
+  Serial.println("Sensor inicializado.");
+  Serial.println("Módem apagado.");
+  Serial.println("Iniciando muestreo...");
+}
+
+// =============================================================
+// LOOP PRINCIPAL
+// =============================================================
+
+void loop() {
+
+  // -----------------------------------------------------------
+  // PASO 1: MUESTREO CONTINUO DEL SENSOR
+  // -----------------------------------------------------------
+
+  int dist = leerDistanciaDYP();
+
+  if (dist > 0) {
+
+    ultimaDistanciaValida = dist;
+
+    Serial.print("Distancia: ");
+
+    Serial.print(ultimaDistanciaValida);
+
+    Serial.print(" mm");
+
+    // Deteccion de alerta
+    if (
+      ultimaDistanciaValida > UMBRAL_DISTANCIA &&
+      !alertaBloqueada
+    ) {
+
+      Serial.println("\n\n**************************************************");
+
+      Serial.println("¡ALERTA DETECTADA! Distancia > 1400 mm");
+
+      Serial.println("Encendiendo Módem SIM7600...");
+
+      Serial.println("**************************************************");
+
+      alertaBloqueada = true;
+    }
+
+    if (alertaBloqueada) {
+
+      Serial.println(" -> [ESTADO: ALERTA ACTIVA / TRANSMITIENDO]");
+
+    } else {
+
+      Serial.println(" -> [ESTADO: OK / MODEM OFF]");
+
+    }
+
+  } else {
+
+    Serial.println(" -> Buscando señal del sensor...");
+
+  }
+
+  // -----------------------------------------------------------
+  // PASO 2: ENCENDIDO DEL MODEM AL DETECTAR ALERTA
+  // -----------------------------------------------------------
+
+  if (alertaBloqueada && !modemEncendido) {
+
+    digitalWrite(MODEM_POWER_PIN, HIGH);
+
+    delay(3000);
+
+    if (encenderYConectarModem()) {
+
+      modemEncendido = true;
+
+      // Forzar primer envio inmediato
+      ultimoEnvioThingSpeak = millis() - SEND_INTERVAL_MS;
+
+    } else {
+
+      Serial.println("ERROR: Fallo al iniciar módem.");
+
+      Serial.println("Se intentará nuevamente.");
+
+      delay(1000);
+
+    }
+  }
+
+  // -----------------------------------------------------------
+  // PASO 3: TELEMETRIA A THINGSPEAK CADA 16 SEGUNDOS
+  // -----------------------------------------------------------
+
+  if (alertaBloqueada && modemEncendido) {
+
+    if (millis() - ultimoEnvioThingSpeak >= SEND_INTERVAL_MS) {
+
+      if (ultimaDistanciaValida > 0) {
+
+        float voltaje = leerVoltajeFuente();
+
+        // Verificar conexion GPRS
+        if (!modem.isGprsConnected()) {
+
+          Serial.println("Reconectando sesión GPRS...");
+
+          if (!modem.gprsConnect(apn, user, pass)) {
+
+            Serial.println("ERROR: No se pudo reconectar GPRS.");
+
+            ultimoEnvioThingSpeak = millis();
+
+            delay(200);
+
+            return;
+          }
+        }
+
+        // Enviar datos
+        enviarThingSpeak(
+          ultimaDistanciaValida,
+          voltaje
+        );
+
+        ultimoEnvioThingSpeak = millis();
+
+      }
+    }
+  }
+
+  // -----------------------------------------------------------
+  // PASO 4: DEEP SLEEP SI NO HUBO ALERTA EN 30 SEGUNDOS
+  // -----------------------------------------------------------
+
+  if (
+    millis() - tiempoInicioCiclo >= TIEMPO_LECTURA_MS &&
+    !alertaBloqueada
+  ) {
+
+    Serial.println("\n------------------------------------------");
+
+    Serial.println("30s transcurridos sin alerta (>1400 mm).");
+
+    Serial.println("El módem nunca se encendió.");
+
+    Serial.println("Apagando sensor y entrando en Deep Sleep (30s)...");
+
+    Serial.println("------------------------------------------");
+
+    // Apagar salidas
+    digitalWrite(MODEM_POWER_PIN, LOW);
+
+    digitalWrite(SENSOR_POWER_PIN, LOW);
+
+    Serial.flush();
+
+    // Configurar despertar por temporizador
+    esp_sleep_enable_timer_wakeup(
+      TIME_TO_SLEEP * uS_TO_S_FACTOR
+    );
+
+  esp_deep_sleep_start();
+  }
+
+  delay(200);
+}
+
+// =============================================================
+// FUNCIONES AUXILIARES
+// =============================================================
+
+// =============================================================
+// LECTURA Y DECODIFICACION DEL SENSOR DYP-A19
+// =============================================================
+
+int leerDistanciaDYP() {
+
+  // Limpiar buffer UART
+  while (SensorSerial.available() > 0) {
+
+    SensorSerial.read();
+
+  }
+
+  // Enviar comando Trigger
+  SensorSerial.write(0x55);
+
+  delay(50);
+
+  uint8_t buffer[4];
+
+  unsigned long timeout = millis();
+
+  while (millis() - timeout < 400) {
+
+    if (SensorSerial.available() >= 4) {
+
+      if (SensorSerial.read() == 0xFF) {
+
+        buffer[0] = 0xFF;
+
+        buffer[1] = SensorSerial.read();
+
+        buffer[2] = SensorSerial.read();
+
+        buffer[3] = SensorSerial.read();
+
+        uint8_t checksum =
+          (buffer[0] + buffer[1] + buffer[2]) & 0xFF;
+
+        if (checksum == buffer[3]) {
+
+          return (buffer[1] << 8) + buffer[2];
+
+        }
+      }
+    }
+  }
+
+  return -1;
+}
+
+// =============================================================
+// LECTURA DE VOLTAJE DE LA FUENTE
+// =============================================================
+
+float leerVoltajeFuente() {
+
+  uint32_t sumaMilliVolts = 0;
+
+  const int muestras = 20;
+
+  for (int i = 0; i < muestras; i++) {
+
+    sumaMilliVolts += analogReadMilliVolts(PIN_FUENTE);
+
+    delay(2);
+
+  }
+
+  float promedioMilliVolts =
+    (float)sumaMilliVolts / muestras;
+
+  // Convertir a voltios
+  float voltajePin = promedioMilliVolts / 1000.0;
+
+  // Reconstruir tension original
+  float voltajeFuente =
+    voltajePin * FACTOR_DIVISOR;
+
+  return voltajeFuente;
+}
+
+// =============================================================
+// INICIALIZACION DEL SIM7600 Y CONEXION A CLARO
+// =============================================================
+
+bool encenderYConectarModem() {
+
+  // Inicializar UART1
+  SerialAT.begin(
+    115200,
+    SERIAL_8N1,
+    MODEM_RX,
+    MODEM_TX
+  );
+
+  delay(1000);
+
+  Serial.println("Inicializando comandos AT del módem SIM7600...");
+
+  // Intentos de inicializacion
+  bool modemOK = false;
+
+  for (int i = 0; i < 5; i++) {
+
+    if (modem.init()) {
+
+      modemOK = true;
+
+      break;
+
+    }
+
+    Serial.println("Esperando respuesta del módem...");
+
+    delay(1000);
+
+  }
+
+  if (!modemOK) {
+
+    Serial.println("ERROR: Módem no responde AT.");
+
+    return false;
+
+  }
+
+  // Deshabilitar Auto-Sleep
+  modem.sendAT("+CSCLK=0");
+
+  modem.waitResponse();
+
+  http.setTimeout(5000);
+
+  // -----------------------------------------------------------
+  // REGISTRO EN RED CELULAR
+  // -----------------------------------------------------------
+
+  Serial.println("Registrando en red celular Claro...");
+
+  if (!modem.waitForNetwork(20000L)) {
+
+    Serial.println("Reintentando registro de red...");
+
+    modem.sendAT("+CFUN=1");
+
+    modem.waitResponse();
+
+    if (!modem.waitForNetwork(15000L)) {
+
+      Serial.println("ERROR: Sin señal de red celular.");
+
+      return false;
+
+    }
+  }
+
+  // -----------------------------------------------------------
+  // CONEXION GPRS
+  // -----------------------------------------------------------
+
+  Serial.println("Conectando APN igprs.claro.com.ar...");
+
+  if (!modem.gprsConnect(apn, user, pass)) {
+
+    Serial.println("ERROR: Fallo al activar datos GPRS.");
+
+    return false;
+
+  }
+
+  Serial.println("¡CONEXIÓN 4G Y GPRS LISTAS!");
+
+  return true;
+}
+
+// =============================================================
+// ENVIO HTTP GET A THINGSPEAK
+// =============================================================
+
+void enviarThingSpeak(int distancia, float voltaje) {
+
+  int csq = modem.getSignalQuality();
+
+  Serial.print("\n[ThingSpeak] Enviando -> Distancia: ");
+
+  Serial.print(distancia);
+
+  Serial.print(" mm | Voltaje: ");
+
+  Serial.print(voltaje, 2);
+
+  Serial.print(" V | CSQ: ");
+
+  Serial.println(csq);
+
+  // Construir URL
+  String url =
+    "/update?api_key=" + apiKey +
+    "&field1=" + String(distancia) +
+    "&field2=" + String(voltaje, 2);
+
+  // Peticion HTTP
+  http.get(url);
+
+  int statusCode = http.responseStatusCode();
+
+  String response = http.responseBody();
+
+  if (statusCode == 200 && response != "0") {
+
+    Serial.print("-> Transmisión correcta. Entry ID: ");
+
+    Serial.println(response);
+
+  } else {
+
+    Serial.print("-> Error HTTP. Código: ");
+
+    Serial.println(statusCode);
+
+    Serial.print("Respuesta: ");
+
+    Serial.println(response);
+
+  }
+
+  http.stop();
+}
