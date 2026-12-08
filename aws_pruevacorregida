@@ -411,6 +411,20 @@ bool enviarDatoMQTT(const String &topic, const String &payload) {
   return false;
 }
 
+// Recuperacion de ultimo recurso: si CMQTTCONNECT no entrega su URC final
+// dentro del tiempo maximo, no enviar REL/STOP mientras el cliente esta ocupado.
+// Se corta y restablece la alimentacion del modem para limpiar su estado interno.
+void reiniciarAlimentacionModem() {
+  Serial.println("\nTimeout MQTT sin respuesta final: reiniciando alimentacion del A7670SA...");
+  digitalWrite(MODEM_POWER_PIN, LOW);
+  delay(5000);
+  while (SerialAT.available()) SerialAT.read();
+  digitalWrite(MODEM_POWER_PIN, HIGH);
+  delay(5000);
+  while (SerialAT.available()) SerialAT.read();
+  Serial.println("Alimentacion del modem restablecida.");
+}
+
 bool conectarAWS() {
   Serial.println("\n--- Cargando certificados en el A7670SA ---");
   bool caOK = descargarCertificadoNativo("ca.pem", AWS_ROOT_CA);
@@ -448,6 +462,15 @@ bool conectarAWS() {
   String r = ejecutarAT(String("+CMQTTACCQ=0,\"") + MQTT_CLIENT_ID + "\",1", 10000);
   if (r.indexOf("OK") < 0 || r.indexOf("ERROR") >= 0) {
     Serial.println("ERROR: no se pudo adquirir el cliente MQTT.");
+    ejecutarAT("+CMQTTSTOP", 5000);
+    return false;
+  }
+
+  // Aumenta el limite de operacion MQTT del modem al maximo documentado (120 s).
+  // Se configura con el cliente ya adquirido y antes de iniciar la conexion.
+  if (!comandoATOK("+CMQTTCFG=\"optimeout\",0,120", 5000)) {
+    Serial.println("ERROR: no se pudo configurar el timeout de operaciones MQTT.");
+    ejecutarAT("+CMQTTREL=0", 5000);
     ejecutarAT("+CMQTTSTOP", 5000);
     return false;
   }
@@ -501,8 +524,9 @@ bool conectarAWS() {
   Serial.println(comando);
   SerialAT.print(comando);
 
-  // La respuesta puede tardar bastante: no cortar a los 7 segundos.
-  String resp = esperarResultadoConexionMQTT(90000UL);
+  // El modem puede tardar hasta 120 s. Dejamos margen adicional para recibir
+  // la URC final; nunca liberar el cliente mientras CMQTTCONNECT siga pendiente.
+  String resp = esperarResultadoConexionMQTT(150000UL);
   Serial.print("Resultado conexion AWS: ");
   Serial.println(resp);
 
@@ -514,8 +538,16 @@ bool conectarAWS() {
   Serial.println("ERROR: AWS/modem no establecio la sesion MQTT.");
   Serial.println("Se muestra la respuesta completa para diagnosticar el codigo de error.");
 
-  // La conexión falló: liberar el cliente y detener el servicio antes del
-  // próximo intento. No ejecutar CMQTTDISC porque no quedó conectado.
+  // Si no llego la URC final, el modem puede seguir ocupado. No enviar
+  // CMQTTREL/CMQTTSTOP: cortar alimentacion evita el error client busy
+  // y deja el modem en un estado limpio para el siguiente intento.
+  if (resp.indexOf("+CMQTTCONNECT:") < 0) {
+    reiniciarAlimentacionModem();
+    return false;
+  }
+
+  // Si recibimos la URC final con error, la operacion ya termino y es seguro
+  // intentar liberar el cliente y detener el servicio MQTT.
   ejecutarAT("+CMQTTREL=0", 5000);
   ejecutarAT("+CMQTTSTOP", 5000);
   return false;
