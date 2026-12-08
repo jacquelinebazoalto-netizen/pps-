@@ -1,0 +1,743 @@
+#define TINY_GSM_MODEM_SIM7600
+
+#include <Arduino.h>
+#include <HardwareSerial.h>
+#include <TinyGsmClient.h>
+#include "esp_sleep.h"
+
+// =============================================================
+// ESP32-C3 SUPERMINI + A7670SA + DYP-A19 + AWS IoT Core (MQTT)
+// Conserva la logica del proyecto: alerta si distancia > 1400 mm.
+// Alerta activa: publica distancia y voltaje cada 16 segundos.
+// =============================================================
+
+// --- PINES ESP32-C3 SUPERMINI ---
+#define MODEM_POWER_PIN   4
+#define SENSOR_POWER_PIN  10
+#define SENSOR_RX         20
+#define SENSOR_TX         21
+#define MODEM_TX          0
+#define MODEM_RX          1
+#define PIN_FUENTE        3
+
+// --- TIEMPOS Y UMBRAL ---
+#define UMBRAL_DISTANCIA  1400
+#define TIEMPO_LECTURA_MS 30000UL
+#define TIME_TO_SLEEP     10
+#define uS_TO_S_FACTOR    1000000ULL
+#define SEND_INTERVAL_MS  16000UL
+
+// --- DIVISOR DE TENSION ---
+const float R1 = 20000.0;
+const float R2 = 30000.0;
+const float FACTOR_DIVISOR = (R1 + R2) / R2;
+
+// --- CLARO / AWS ---
+const char APN[] = "igprs.claro.com.ar";
+const char APN_USER[] = "";
+const char APN_PASS[] = "";
+const char AWS_ENDPOINT[] = "a1ycblwk8mm1bk-ats.iot.us-east-1.amazonaws.com";
+const uint16_t AWS_PORT = 8883;
+const char MQTT_CLIENT_ID[] = "esp32_prueba";
+const char MQTT_TOPIC[] = "prueba/esp32";
+
+// --- CERTIFICADOS AWS ---
+const char AWS_ROOT_CA[] = R"PEM(-----BEGIN CERTIFICATE-----
+MIIDQTCCAimgAwIBAgITBmyfz5m/jAo54vB4ikPmljZbyjANBgkqhkiG9w0BAQsF
+ADA5MQswCQYDVQQGEwJVUzEPMA0GA1UEChMGQW1hem9uMRkwFwYDVQQDExBBbWF6
+b24gUm9vdCBDQSAxMB4XDTE1MDUyNjAwMDAwMFoXDTM4MDExNzAwMDAwMFowOTEL
+MAkGA1UEBhMCVVMxDzANBgNVBAoTBkFtYXpvbjEZMBcGA1UEAxMQQW1hem9uIFJv
+b3QgQ0EgMTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALJ4gHHKeNXj
+ca9HgFB0fW7Y14h29Jlo91ghYPl0hAEvrAIthtOgQ3pOsqTQNroBvo3bSMgHFzZM
+9O6II8c+6zf1tRn4SWiw3te5djgdYZ6k/oI2peVKVuRF4fn9tBb6dNqcmzU5L/qw
+IFAGbHrQgLKm+a/sRxmPUDgH3KKHOVj4utWp+UhnMJbulHheb4mjUcAwhmahRWa6
+VOujw5H5SNz/0egwLX0tdHA114gk957EWW67c4cX8jJGKLhD+rcdqsq08p8kDi1L
+93FcXmn/6pUCyziKrlA4b9v7LWIbxcceVOF34GfID5yHI9Y/QCB/IIDEgEw+OyQm
+jgSubJrIqg0CAwEAAaNCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMC
+AYYwHQYDVR0OBBYEFIQYzIU07LwMlJQuCFmcx7IQTgoIMA0GCSqGSIb3DQEBCwUA
+A4IBAQCY8jdaQZChGsV2USggNiMOruYou6r4lK5IpDB/G/wkjUu0yKGX9rbxenDI
+U5PMCCjjmCXPI6T53iHTfIUJrU6adTrCC2qJeHZERxhlbI1Bjjt/msv0tadQ1wUs
+N+gDS63pYaACbvXy8MWy7Vu33PqUXHeeE6V/Uq2V8viTO96LXFvKWlJbYK8U90vv
+o/ufQJVtMVT8QtPHRh8jrdkPSHCa2XV4cdFyQzR1bldZwgJcJmApzyMZFo6IQ6XU
+5MsI+yMRQ+hDKXJioaldXgjUkK642M4UwtBV8ob2xJNDd2ZhwLnoQdeXeGADbkpy
+rqXRfboQnoZsG4q5WTP468SQvvG5
+-----END CERTIFICATE-----)PEM";
+
+const char AWS_DEVICE_CERT[] = R"PEM(-----BEGIN CERTIFICATE-----
+MIIDWTCCAkGgAwIBAgIUdRk70RV/Qhe0tCeqY1u96IlqG+YwDQYJKoZIhvcNAQEL
+BQAwTTFLMEkGA1UECwxCQW1hem9uIFdlYiBTZXJ2aWNlcyBPPUFtYXpvbi5jb20g
+SW5jLiBMPVNlYXR0bGUgU1Q9V2FzaGluZ3RvbiBDPVVTMB4XDTI2MTAwOTIzMTc1
+MloXDTQ5MTIzMTIzNTk1OVowHjEcMBoGA1UEAwwTQVdTIElvVCBDZXJ0aWZpY2F0
+ZTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAK2vyMyYQZq9sP3EC5zG
+hR4nrFXaE5TvSkXjgGralDFuq2cYSlOUuPsolwjEhXUSjzVcKvIDOycADxjBN7oY
+ct3kkeO2k7hOlvycn7Gwvj9ieurQl8CplmXmxaYsfUBPg3gCq00UA7iQlGB1Sp4x
+4WQvsvK/1QyeHX4QeA4sy4gszht6h8q9DG1hBMd8zoB2wCvmdu3qDovh/7oN31Qw
+s3jyct64In7Va90Jq5w0L/RFo8RZWlVJ+NPpAWDUw3lF5qFmeG2+CresUXqaPxoy
+gqifvLvkRVn7oIWV06Mq8ctynzc7BW21zCKe+/H4WaiYG8yjOThPEc/5UbxaXZSR
+b3sCAwEAAaNgMF4wHwYDVR0jBBgwFoAU/WVYQEFUYmBdQMSTgEXwYjB6/3EwHQYD
+VR0OBBYEFBrdT7fMeTaN3Y8wacn8+2oXWyVmMAwGA1UdEwEB/wQCMAAwDgYDVR0P
+AQH/BAQDAgeAMA0GCSqGSIb3DQEBCwUAA4IBAQB2m87Xph2k2uUBI/ARMvE89wuR
+5I133TrEUhdai5empC22K/A5+Y5Th9ouMW9cHD15V0UG9Mez1vgIHOZ/HgwTwETq
+pbPftAc10H7ScmHJylLTyfoX7QkUAHrdjip0fG7mHb/Vth1QNTtG4tOznMjV8NHp
+OsthbgmjZc050CefiRd787qPM0AAeq/1XTkHekZwiMsaKp4RZ2wG8ymX4POyJEVF
+H+McLkAQ6X4kQbFw1XxE9x5Eq7xarEnvMaL96if7o8DbXOoIJuFs8Z/okkt92fcu
+n6Y90zcJmmwZopNDMqAnlchBZ5s4XUDEk+pcLAR77XYMDORYQBw8yKZxoeb9
+-----END CERTIFICATE-----)PEM";
+
+const char AWS_PRIVATE_KEY[] = R"PEM(-----BEGIN RSA PRIVATE KEY-----
+MIIEpAIBAAKCAQEAra/IzJhBmr2w/cQLnMaFHiesVdoTlO9KReOAatqUMW6rZxhK
+U5S4+yiXCMSFdRKPNVwq8gM7JwAPGME3uhhy3eSR47aTuE6W/JyfsbC+P2J66tCX
+wKmWZebFpix9QE+DeAKrTRQDuJCUYHVKnjHhZC+y8r/VDJ4dfhB4DizLiCzOG3qH
+yr0MbWEEx3zOgHbAK+Z27eoOi+H/ug3fVDCzePJy3rgiftVr3QmrnDQv9EWjxFla
+VUn40+kBYNTDeUXmoWZ4bb4Kt6xRepo/GjKCqJ+8u+RFWfughZXToyrxy3KfNzsF
+bbXMIp778fhZqJgbzKM5OE8Rz/lRvFpdlJFvewIDAQABAoIBAEiPXnDyzr2Jr85k
+P4Gwgd5WLq3zHCklSr8lyvlY9X4tQNgiErMWN61diLN1/lcpeMCPD7XpWaXyZVwv
+JEvPePVwTu510QK3emZwPFrsfp5WUwmUOUGY16ccoMfKYE0kqsTRQKVDzkYlyIb/
+mTu7lPDY6IZ3U9cgmyuWT8GEP0dU2FVNfy6qk2DN3/+5d5QtPCFMOUTemxYeq+nc
+FClotbxLAE9Pnh5zWiW7ImEQr4O4bsoVKJ+Qgf8BTzLVifOmI/uGIan+wKverTiK
+9oDt5VR1anZEZpKdlMtruIXmvtkVMXHrkwQkumx4XUMz6Ga44j0LBaB8hcQWXCUs
+IO4wcIkCgYEA1iAM3lcvraZHBwNC+aF/iAp0WGBCNVrongtlVE9NjH1c+sB9tm0m
+W9LvH/8GC7gUHEIWgRkhRXISd9Az59vfRfkxmjcOXyyyLc7kEqkXMQbx4cRVLy4z
++Z82Q7hbvIjTXYF61MbNlUOLMcfWNUuIc4ZAtOEd2hTa7H1xJZmnsG8CgYEAz6c4
+xcDEyeP0N9qYvi5oMfuJYJ8HkTAPYeIMHQvkT3NVsesVR2zE9vO3c1koHVSzb8q1
+C7NmuZObQUbne2/FWU7+sOa1tEBgsRwSVqGOTjvuqZwwk3H9RY37EQAueHZDVsZk
+24oZ9izfiwkueoxOIs0Sjo4+ufbwug6FYD0/37UCgYEAi7G1M4kl7eBBDm4uT7Xx
+AcvwQ4fpKe35PMKqhOqH6VQQSPc0DMQA9n8SyokSZKrfU+A51leSwT++lLQcaPOl
+In2EwtuQYL9EL2Z+nT37h1zEiUoRWQqHlh8sw9mO391UJ/jFLfPVQ8AhG4UIVxTE
+HLpFlLwZQaHBgfAE1Ub9g7kCgYANVt6sxW9e0Mf1dpNtVCnZXCE9Fbo0t3OlhBHn
+I8Zs3CnbHhDl37TfcFSOkmGjULeeLNVohQPKVBMbJGTmZw20aQCveIKfq6sKdZUv
+/3zWxb7VInV0Y1QzzaUdOHfDwUUeI+yCteJpEATkN5jGwpCaZ7YTdkvNQnHAYgJr
+ZkPeKQKBgQDEffXLpQC7H88TmrdtpIwdGhPeKQpAMMGszJS5eFEvK1gqWZK8dLYn
+O13BeNraz7gh+HNE2uHkHUxSl/Vxnjba4CHN2ytD1nBZ9DVIOakQriiy0ZyYnrOY
+ivSxzXKhfp4cxk0awrbSqiV7RjikSGeuPP+fTE4c1Vwc2fpi4Fxw4A==
+-----END RSA PRIVATE KEY-----)PEM";
+
+// --- UART Y OBJETOS ---
+HardwareSerial SerialAT(1);
+HardwareSerial SensorSerial(0);
+TinyGsm modem(SerialAT);
+
+// --- ESTADO DEL SISTEMA ---
+bool alertaBloqueada = false;
+bool modemEncendido = false;
+bool mqttConectado = false;
+unsigned long tiempoInicioCiclo = 0;
+unsigned long ultimoEnvioAWS = 0;
+int ultimaDistanciaValida = -1;
+
+// =============================================================
+// FUNCIONES AT PARA CERTIFICADOS Y MQTT
+// =============================================================
+
+String leerRespuestaAT(unsigned long timeoutMs, const char *esperar = nullptr) {
+  String respuesta;
+  unsigned long inicio = millis();
+
+  while (millis() - inicio < timeoutMs) {
+    while (SerialAT.available()) {
+      char c = (char)SerialAT.read();
+      respuesta += c;
+
+      if (esperar && respuesta.indexOf(esperar) >= 0) {
+        return respuesta;
+      }
+
+      if (!esperar) {
+        if (respuesta.indexOf("\r\nOK\r\n") >= 0 ||
+            respuesta.endsWith("\r\nOK\r\n") ||
+            respuesta.indexOf("\r\nERROR\r\n") >= 0 ||
+            respuesta.endsWith("\r\nERROR\r\n")) {
+          return respuesta;
+        }
+      }
+    }
+    delay(2);
+  }
+  return respuesta;
+}
+
+String ejecutarAT(const String &comando, unsigned long timeoutMs = 5000) {
+  while (SerialAT.available()) SerialAT.read();
+  Serial.print("\n[AT] ");
+  Serial.println(comando);
+  SerialAT.print("AT");
+  SerialAT.print(comando);
+  SerialAT.print("\r\n");
+  String r = leerRespuestaAT(timeoutMs);
+  Serial.print("[RESPUESTA] ");
+  Serial.println(r);
+  return r;
+}
+
+// Lee la respuesta completa de CMQTTSTART.
+// El A7670SA puede entregar "OK" y después la URC "+CMQTTSTART: 0".
+// IMPORTANTE: no evaluar la URC hasta recibir el salto de línea completo,
+// porque UART puede entregar "+CMQTTSTART:" y el "0" en bloques separados.
+bool iniciarServicioMQTT() {
+  while (SerialAT.available()) SerialAT.read();
+
+  Serial.println("[AT] +CMQTTSTART");
+  SerialAT.print("AT+CMQTTSTART\r\n");
+
+  String r;
+  String lineaMQTT;
+  bool dentroDeURC = false;
+  unsigned long inicio = millis();
+
+  while (millis() - inicio < 20000UL) {
+    while (SerialAT.available()) {
+      char c = (char)SerialAT.read();
+      r += c;
+
+      if (dentroDeURC) {
+        if (c == '\n') {
+          lineaMQTT.trim();
+          Serial.print("[MQTT START URC] ");
+          Serial.println(lineaMQTT);
+
+          int separador = lineaMQTT.indexOf(':');
+          if (separador >= 0) {
+            String codigo = lineaMQTT.substring(separador + 1);
+            codigo.trim();
+
+            if (codigo == "0") {
+              Serial.print("[MQTT START] ");
+              Serial.println(r);
+              return true;
+            }
+          }
+
+          Serial.print("[MQTT START ERROR] ");
+          Serial.println(r);
+          return false;
+        } else if (c != '\r') {
+          lineaMQTT += c;
+        }
+      } else {
+        if (r.endsWith("+CMQTTSTART:")) {
+          dentroDeURC = true;
+          lineaMQTT = "+CMQTTSTART:";
+        } else if (r.indexOf("\r\nERROR\r\n") >= 0 ||
+                   r.endsWith("ERROR\r\n")) {
+          Serial.print("[MQTT START ERROR] ");
+          Serial.println(r);
+          return false;
+        }
+      }
+    }
+    delay(2);
+  }
+
+  Serial.print("[MQTT START TIMEOUT] ");
+  Serial.println(r);
+  return false;
+}
+
+// CMQTTCONNECT entrega primero el resultado inmediato (normalmente OK)
+// y después la URC +CMQTTCONNECT: 0,<resultado>.
+String esperarResultadoConexionMQTT(unsigned long timeoutMs) {
+  String respuesta;
+  String linea;
+  bool recibioOK = false;
+  bool recibioERROR = false;
+  unsigned long inicio = millis();
+  unsigned long ultimoByte = inicio;
+
+  while (millis() - inicio < timeoutMs) {
+    while (SerialAT.available() > 0) {
+      char c = (char)SerialAT.read();
+      respuesta += c;
+      ultimoByte = millis();
+
+      if (c == '\n') {
+        linea.trim();
+        if (linea.length() > 0) {
+          Serial.print("[AWS MQTT RX] ");
+          Serial.println(linea);
+        }
+
+        if (linea == "OK") recibioOK = true;
+        if (linea == "ERROR") recibioERROR = true;
+
+        // La URC es el resultado final real de la conexión.
+        if (linea.startsWith("+CMQTTCONNECT:")) {
+          return respuesta;
+        }
+        linea = "";
+      } else if (c != '\r') {
+        linea += c;
+      }
+    }
+
+    // Si el módem responde ERROR sin URC, esperar un margen por si la URC
+    // llega inmediatamente después. No confundir el OK inicial con conexión.
+    if (recibioERROR && millis() - ultimoByte >= 3000UL) {
+      break;
+    }
+    delay(2);
+  }
+
+  if (respuesta.length() == 0) {
+    Serial.println("[AWS MQTT RX] No se recibieron bytes del modem despues de CMQTTCONNECT.");
+  } else if (recibioOK && respuesta.indexOf("+CMQTTCONNECT:") < 0) {
+    Serial.println("[AWS MQTT RX] El modem acepto el comando (OK), pero no entrego la URC final +CMQTTCONNECT.");
+  } else if (recibioERROR && respuesta.indexOf("+CMQTTCONNECT:") < 0) {
+    Serial.println("[AWS MQTT RX] El modem devolvio ERROR sin codigo MQTT final.");
+  } else {
+    Serial.println("[AWS MQTT RX] Tiempo agotado esperando el resultado final.");
+  }
+  return respuesta;
+}
+
+bool comandoATOK(const String &comando, unsigned long timeoutMs = 5000) {
+  String r = ejecutarAT(comando, timeoutMs);
+  return (r.indexOf("OK") >= 0 && r.indexOf("ERROR") < 0);
+}
+
+// NETCLOSE entrega primero OK y luego la URC +NETCLOSE:0.
+// No basta con esperar OK: verificamos también el estado final del servicio.
+bool cerrarServicioSockets() {
+  Serial.println("\n[AT] +NETCLOSE");
+  while (SerialAT.available()) SerialAT.read();
+  SerialAT.print("AT+NETCLOSE\r\n");
+
+  String respuesta;
+  bool recibioOK = false;
+  bool recibioError = false;
+  unsigned long inicio = millis();
+  unsigned long ultimoByte = inicio;
+
+  while (millis() - inicio < 15000UL) {
+    while (SerialAT.available()) {
+      char c = (char)SerialAT.read();
+      respuesta += c;
+      ultimoByte = millis();
+      if (respuesta.indexOf("\r\nOK\r\n") >= 0 || respuesta.endsWith("\r\nOK\r\n")) recibioOK = true;
+      if (respuesta.indexOf("\r\nERROR\r\n") >= 0 || respuesta.endsWith("\r\nERROR\r\n")) recibioError = true;
+    }
+    if (recibioError) break;
+    if (recibioOK && respuesta.indexOf("+NETCLOSE:") >= 0) break;
+    if (recibioOK && millis() - ultimoByte >= 2500UL) break;
+    delay(2);
+  }
+
+  Serial.print("[RESPUESTA NETCLOSE] ");
+  Serial.println(respuesta);
+  if (!recibioOK || recibioError) return false;
+  if (respuesta.indexOf("+NETCLOSE: 0") >= 0) return true;
+
+  // Algunas versiones de firmware no entregan la URC al mismo tiempo.
+  // Consultar el estado real evita declarar fallo solo porque faltó esa URC.
+  String estado = ejecutarAT("+NETOPEN?", 5000);
+  return estado.indexOf("+NETOPEN: 0") >= 0 && estado.indexOf("ERROR") < 0;
+}
+
+// TinyGSM A7670X abre NETOPEN dentro de modem.gprsConnect().
+// Aqui solamente verificamos que ese servicio haya quedado abierto.
+bool abrirServicioSocketsIPv4() {
+  Serial.println("\n--- Verificando servicio de sockets IPv4 ---");
+  String estado = ejecutarAT("+NETOPEN?", 5000);
+  if (estado.indexOf("+NETOPEN: 1") >= 0) {
+    Serial.println("Servicio de sockets abierto correctamente.");
+    return true;
+  }
+  Serial.println("ERROR: TinyGSM no dejo abierto el servicio NETOPEN.");
+  Serial.println(estado);
+  return false;
+}
+
+bool esperarPrompt(unsigned long timeoutMs = 10000) {
+  String r = leerRespuestaAT(timeoutMs, ">");
+  if (r.indexOf('>') >= 0) return true;
+  Serial.print("No se recibio prompt. Respuesta: ");
+  Serial.println(r);
+  return false;
+}
+
+bool esperarOK(unsigned long timeoutMs = 15000) {
+  String r = leerRespuestaAT(timeoutMs, "OK");
+  if (r.indexOf("OK") >= 0 && r.indexOf("ERROR") < 0) return true;
+  Serial.print("No se recibio OK. Respuesta: ");
+  Serial.println(r);
+  return false;
+}
+
+bool descargarCertificadoNativo(const char *nombre, const char *contenido) {
+  size_t longitud = strlen(contenido);
+  while (SerialAT.available()) SerialAT.read();
+  Serial.print("Cargando "); Serial.print(nombre);
+  Serial.print(" ("); Serial.print(longitud); Serial.println(" bytes)");
+
+  SerialAT.print("AT+CCERTDOWN=\"");
+  SerialAT.print(nombre);
+  SerialAT.print("\",");
+  SerialAT.print(longitud);
+  SerialAT.print("\r\n");
+
+  if (!esperarPrompt(10000)) return false;
+  SerialAT.write((const uint8_t *)contenido, longitud);
+  if (!esperarOK(20000)) return false;
+  Serial.println("Certificado cargado.");
+  return true;
+}
+
+bool enviarDatoMQTT(const String &topic, const String &payload) {
+  while (SerialAT.available()) SerialAT.read();
+  SerialAT.print("AT+CMQTTTOPIC=0,");
+  SerialAT.print(topic.length());
+  SerialAT.print("\r\n");
+  if (!esperarPrompt(10000)) return false;
+  SerialAT.write((const uint8_t *)topic.c_str(), topic.length());
+  if (!esperarOK(10000)) return false;
+
+  while (SerialAT.available()) SerialAT.read();
+  SerialAT.print("AT+CMQTTPAYLOAD=0,");
+  SerialAT.print(payload.length());
+  SerialAT.print("\r\n");
+  if (!esperarPrompt(10000)) return false;
+  SerialAT.write((const uint8_t *)payload.c_str(), payload.length());
+  if (!esperarOK(10000)) return false;
+
+  while (SerialAT.available()) SerialAT.read();
+  SerialAT.print("AT+CMQTTPUB=0,0,60,0\r\n");
+  String r = leerRespuestaAT(70000, "+CMQTTPUB:");
+  Serial.print("Respuesta publicacion: ");
+  Serial.println(r);
+  if (r.indexOf("+CMQTTPUB: 0,0") >= 0) {
+    Serial.println("PUBLICACION MQTT EXITOSA EN AWS");
+    return true;
+  }
+  Serial.println("ERROR: AWS no confirmo la publicacion MQTT.");
+  return false;
+}
+
+bool conectarAWS() {
+  Serial.println("\n--- Cargando certificados en el A7670SA ---");
+  bool caOK = descargarCertificadoNativo("ca.pem", AWS_ROOT_CA);
+  bool certOK = descargarCertificadoNativo("cert.pem", AWS_DEVICE_CERT);
+  bool keyOK = descargarCertificadoNativo("key.pem", AWS_PRIVATE_KEY);
+
+  if (!caOK || !certOK || !keyOK) {
+    Serial.println("ERROR: fallo la carga de uno o mas certificados.");
+    return false;
+  }
+
+  Serial.println("\n--- Configurando perfil SSL ---");
+  if (!comandoATOK("+CSSLCFG=\"sslversion\",0,4") ||
+      !comandoATOK("+CSSLCFG=\"ignorelocaltime\",0,1") ||
+      !comandoATOK("+CSSLCFG=\"authmode\",0,2") ||
+      !comandoATOK("+CSSLCFG=\"cacert\",0,\"ca.pem\"") ||
+      !comandoATOK("+CSSLCFG=\"clientcert\",0,\"cert.pem\"") ||
+      !comandoATOK("+CSSLCFG=\"clientkey\",0,\"key.pem\"") ||
+      !comandoATOK("+CSSLCFG=\"enableSNI\",0,1")) {
+    Serial.println("ERROR: no se pudo configurar el perfil SSL.");
+    return false;
+  }
+
+  // No se ejecutan DISC/REL/STOP a ciegas. Si hubo un intento anterior
+  // fallido, se intenta detener el servicio y se vuelve a iniciar limpiamente.
+  Serial.println("\n--- Iniciando servicio MQTT ---");
+  ejecutarAT("+CMQTTSTOP", 5000); // Si ya estaba detenido, se ignora el ERROR.
+  delay(500);
+
+  if (!iniciarServicioMQTT()) {
+    Serial.println("ERROR: no se pudo iniciar el servicio MQTT.");
+    return false;
+  }
+
+  String r = ejecutarAT(String("+CMQTTACCQ=0,\"") + MQTT_CLIENT_ID + "\",1", 10000);
+  if (r.indexOf("OK") < 0 || r.indexOf("ERROR") >= 0) {
+    Serial.println("ERROR: no se pudo adquirir el cliente MQTT.");
+    ejecutarAT("+CMQTTSTOP", 5000);
+    return false;
+  }
+
+  // IMPORTANTE: CMQTTSSLCFG debe ejecutarse DESPUES de CMQTTSTART
+  // y ANTES de CMQTTCONNECT.
+  if (!comandoATOK("+CMQTTSSLCFG=0,0", 5000)) {
+    Serial.println("ERROR: no se pudo asociar el perfil SSL al cliente MQTT.");
+    ejecutarAT("+CMQTTREL=0", 5000);
+    ejecutarAT("+CMQTTSTOP", 5000);
+    return false;
+  }
+
+  // Antes de usar DNS/MQTT, abrir el servicio de sockets del A7670SA
+  // seleccionando explícitamente el perfil PDP 1 en IPv4.
+  if (!abrirServicioSocketsIPv4()) {
+    Serial.println("ERROR: no se pudo abrir el servicio de sockets IPv4.");
+    ejecutarAT("+CMQTTREL=0", 5000);
+    ejecutarAT("+CMQTTSTOP", 5000);
+    return false;
+  }
+
+  // No forzar DNS publicos: en las pruebas anteriores 1.1.1.1/1.0.0.1
+  // provocaron DNS GENERAL ERROR tanto para Google como para AWS.
+  // Se conserva el DNS que entrega Claro en el contexto PDP.
+  Serial.println("\n--- Verificando DNS entregado/configurado por Claro ---");
+  ejecutarAT("+CGCONTRDP=1", 5000);
+  ejecutarAT("+CDNSCFG?", 5000);
+
+  Serial.println("\n--- Probando DNS con un dominio externo ---");
+  String dnsExterno = ejecutarAT("+CDNSGIP=\"www.google.com\"", 15000);
+  if (dnsExterno.indexOf("+CDNSGIP: 1,") < 0 && dnsExterno.indexOf("+CDNSGIP: 2,") < 0) {
+    Serial.println("AVISO: no se pudo resolver www.google.com; se comprobara igualmente AWS.");
+  }
+
+  Serial.println("\n--- Probando DNS de AWS ---");
+  String dnsAWS = ejecutarAT(String("+CDNSGIP=\"") + AWS_ENDPOINT + "\"", 15000);
+  if (dnsAWS.indexOf("+CDNSGIP: 1,") < 0 && dnsAWS.indexOf("+CDNSGIP: 2,") < 0) {
+    Serial.println("ERROR: el A7670SA no pudo resolver el endpoint AWS. No se inicia MQTT.");
+    ejecutarAT("+CMQTTREL=0", 5000);
+    ejecutarAT("+CMQTTSTOP", 5000);
+    return false;
+  }
+
+  Serial.println("\n--- Conectando con AWS IoT Core por MQTT/TLS ---");
+  while (SerialAT.available()) SerialAT.read();
+
+  String comando = String("AT+CMQTTCONNECT=0,\"tcp://") +
+                   AWS_ENDPOINT + ":" + String(AWS_PORT) + "\",60,1\r\n";
+  Serial.print("[AT] ");
+  Serial.println(comando);
+  SerialAT.print(comando);
+
+  // La respuesta puede tardar bastante: no cortar a los 7 segundos.
+  String resp = esperarResultadoConexionMQTT(90000UL);
+  Serial.print("Resultado conexion AWS: ");
+  Serial.println(resp);
+
+  if (resp.indexOf("+CMQTTCONNECT: 0,0") >= 0) {
+    Serial.println("CONEXION MQTT CON AWS ESTABLECIDA.");
+    return true;
+  }
+
+  Serial.println("ERROR: AWS/modem no establecio la sesion MQTT.");
+  Serial.println("Se muestra la respuesta completa para diagnosticar el codigo de error.");
+
+  // La conexión falló: liberar el cliente y detener el servicio antes del
+  // próximo intento. No ejecutar CMQTTDISC porque no quedó conectado.
+  ejecutarAT("+CMQTTREL=0", 5000);
+  ejecutarAT("+CMQTTSTOP", 5000);
+  return false;
+}
+
+// =============================================================
+// SENSOR DYP-A19 Y VOLTAJE
+// =============================================================
+
+int leerDistanciaDYP() {
+  while (SensorSerial.available() > 0) SensorSerial.read();
+  SensorSerial.write(0x55);
+  delay(50);
+  uint8_t buffer[4];
+  unsigned long inicio = millis();
+  while (millis() - inicio < 400) {
+    if (SensorSerial.available() >= 4) {
+      if (SensorSerial.read() == 0xFF) {
+        buffer[0] = 0xFF;
+        buffer[1] = SensorSerial.read();
+        buffer[2] = SensorSerial.read();
+        buffer[3] = SensorSerial.read();
+        uint8_t checksum = (buffer[0] + buffer[1] + buffer[2]) & 0xFF;
+        if (checksum == buffer[3]) return (buffer[1] << 8) + buffer[2];
+      }
+    }
+  }
+  return -1;
+}
+
+float leerVoltajeFuente() {
+  uint32_t suma = 0;
+  const int muestras = 20;
+  for (int i = 0; i < muestras; i++) {
+    suma += analogReadMilliVolts(PIN_FUENTE);
+    delay(2);
+  }
+  float promedioPin = ((float)suma / muestras) / 1000.0;
+  return promedioPin * FACTOR_DIVISOR;
+}
+
+// =============================================================
+// INICIALIZACION DEL MODEM, CLARO Y AWS
+// =============================================================
+
+bool encenderYConectarModem() {
+  static bool uartIniciada = false;
+  if (!uartIniciada) {
+    SerialAT.begin(115200, SERIAL_8N1, MODEM_RX, MODEM_TX);
+    uartIniciada = true;
+  }
+  delay(1000);
+
+  bool modemOK = false;
+  for (int i = 0; i < 5; i++) {
+    if (modem.init()) { modemOK = true; break; }
+    Serial.println("Esperando respuesta AT del A7670SA...");
+    delay(1000);
+  }
+  if (!modemOK) {
+    Serial.println("ERROR: el modem no responde por UART.");
+    return false;
+  }
+  Serial.println("Comunicacion AT con el modem: OK");
+
+  modem.sendAT("+CSCLK=0");
+  modem.waitResponse(3000L);
+
+  Serial.println("Registrando en red Claro...");
+  if (!modem.waitForNetwork(30000L)) {
+    Serial.println("ERROR: no se pudo registrar en la red celular.");
+    return false;
+  }
+  Serial.println("Registro en red celular: OK");
+
+  // TinyGSM A7670X ejecuta NETOPEN dentro de gprsConnect().
+  // CSOCKSETPN solo puede configurarse ANTES de NETOPEN; si el servicio
+  // quedo abierto de un intento anterior, primero se cierra.
+  Serial.println("Preparando perfil PDP IPv4 antes de conectar GPRS...");
+  String estadoSockets = ejecutarAT("+NETOPEN?", 5000);
+  if (estadoSockets.indexOf("+NETOPEN: 1") >= 0) {
+    Serial.println("Cerrando servicio de sockets anterior...");
+    if (!cerrarServicioSockets()) {
+      Serial.println("ERROR: NETOPEN sigue activo; no se puede cambiar el perfil IPv4.");
+      return false;
+    }
+  } else if (estadoSockets.indexOf("+NETOPEN: 0") < 0) {
+    Serial.println("ERROR: no se pudo determinar el estado previo de NETOPEN.");
+    return false;
+  }
+
+  if (!comandoATOK("+CSOCKSETPN=1,1", 10000)) {
+    Serial.println("ERROR: no se pudo seleccionar el perfil PDP 1 IPv4 antes de NETOPEN.");
+    return false;
+  }
+  ejecutarAT("+CSOCKSETPN?", 5000);
+
+  Serial.println("Conectando APN de Claro...");
+  if (!modem.gprsConnect(APN, APN_USER, APN_PASS)) {
+    Serial.println("ERROR: no se pudo establecer GPRS.");
+    return false;
+  }
+  Serial.println("Conexion GPRS: OK");
+
+  ejecutarAT("+CSQ", 3000);
+  ejecutarAT("+CPSI?", 3000);
+  ejecutarAT("+CGPADDR", 3000);
+  Serial.println("\n--- Parametros dinamicos del contexto PDP (incluye DNS de Claro) ---");
+  ejecutarAT("+CGCONTRDP=1", 5000);
+  ejecutarAT("+CGDCONT?", 5000);
+
+  Serial.println("Consultando fecha y hora del modem...");
+  ejecutarAT("+CTZU=1", 3000);
+  ejecutarAT("+CCLK?", 3000);
+
+  return conectarAWS();
+}
+
+// =============================================================
+// SETUP
+// =============================================================
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println();
+  Serial.println("===============================================");
+  Serial.println(" ESP32-C3 + A7670SA + DYP-A19 + AWS IoT MQTT");
+  Serial.println("===============================================");
+
+  analogReadResolution(12);
+  analogSetPinAttenuation(PIN_FUENTE, ADC_11db);
+
+  pinMode(MODEM_POWER_PIN, OUTPUT);
+  digitalWrite(MODEM_POWER_PIN, LOW);
+
+  pinMode(SENSOR_POWER_PIN, OUTPUT);
+  digitalWrite(SENSOR_POWER_PIN, HIGH);
+
+  SensorSerial.begin(9600, SERIAL_8N1, SENSOR_RX, SENSOR_TX);
+  delay(1500);
+  tiempoInicioCiclo = millis();
+
+  Serial.println("Sensor inicializado. Modem apagado.");
+  Serial.println("Iniciando muestreo...");
+}
+
+// =============================================================
+// LOOP
+// =============================================================
+
+void loop() {
+  int distancia = leerDistanciaDYP();
+
+  if (distancia > 0) {
+    ultimaDistanciaValida = distancia;
+    Serial.print("Distancia: ");
+    Serial.print(ultimaDistanciaValida);
+    Serial.print(" mm");
+
+    if (ultimaDistanciaValida > UMBRAL_DISTANCIA && !alertaBloqueada) {
+      Serial.println("\nALERTA: distancia superior a 1400 mm.");
+      alertaBloqueada = true;
+    }
+
+    if (alertaBloqueada) Serial.println(" -> ALERTA ACTIVA / AWS MQTT");
+    else Serial.println(" -> ESTADO OK / MODEM APAGADO");
+  } else {
+    Serial.println("Buscando senal del sensor...");
+  }
+
+  if (alertaBloqueada && !modemEncendido) {
+    Serial.println("Encendiendo modem A7670SA...");
+    digitalWrite(MODEM_POWER_PIN, HIGH);
+    delay(3000);
+
+    if (encenderYConectarModem()) {
+      modemEncendido = true;
+      mqttConectado = true;
+      ultimoEnvioAWS = millis() - SEND_INTERVAL_MS;
+    } else {
+      Serial.println("ERROR: no se pudo iniciar el modem o conectar AWS. Se reintentara en 15 s.");
+      delay(15000);
+    }
+  }
+
+  if (alertaBloqueada && modemEncendido && mqttConectado &&
+      millis() - ultimoEnvioAWS >= SEND_INTERVAL_MS) {
+    if (ultimaDistanciaValida > 0) {
+      if (!modem.isGprsConnected()) {
+        Serial.println("GPRS desconectado. Intentando reconectar...");
+        if (!modem.gprsConnect(APN, APN_USER, APN_PASS)) {
+          Serial.println("No se pudo reconectar GPRS.");
+          ultimoEnvioAWS = millis();
+          delay(200);
+          return;
+        }
+      }
+
+      float voltaje = leerVoltajeFuente();
+      int csq = modem.getSignalQuality();
+      String payload = String("{\"distancia_mm\":") + String(ultimaDistanciaValida) +
+                       ",\"voltaje_v\":" + String(voltaje, 2) +
+                       ",\"csq\":" + String(csq) + "}";
+
+      Serial.println("\nPublicando telemetria en AWS:");
+      Serial.println(payload);
+      if (!enviarDatoMQTT(MQTT_TOPIC, payload)) {
+        Serial.println("La publicacion fallo. Se intentara nuevamente en el proximo ciclo.");
+      }
+      ultimoEnvioAWS = millis();
+    }
+  }
+
+  if (millis() - tiempoInicioCiclo >= TIEMPO_LECTURA_MS && !alertaBloqueada) {
+    Serial.println("30 s sin alerta. Apagando sensor y entrando en Deep Sleep.");
+    digitalWrite(MODEM_POWER_PIN, LOW);
+    digitalWrite(SENSOR_POWER_PIN, LOW);
+    Serial.flush();
+    esp_sleep_enable_timer_wakeup((uint64_t)TIME_TO_SLEEP * uS_TO_S_FACTOR);
+    esp_deep_sleep_start();
+  }
+
+  delay(200);
+}
